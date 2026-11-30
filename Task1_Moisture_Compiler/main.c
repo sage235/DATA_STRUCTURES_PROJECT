@@ -4,20 +4,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdarg.h>
 
 #include "ast.h"
 #include "parser.h"
+#include "codegen.h"
 
 /* =========================================
    CONTROL IDENTIFIERS
    ========================================= */
 
-#define ID_EXPRESSION  101
-#define ID_MOISTURE    102
-#define ID_DRY_SOIL    103
-#define ID_SOIL_WET    104
-#define ID_EVALUATE    105
-#define ID_OUTPUT      106
+#define ID_EXPRESSION 101
+#define ID_MOISTURE   102
+#define ID_DRY_SOIL   103
+#define ID_SOIL_WET   104
+#define ID_EVALUATE   105
+#define ID_OUTPUT     106
 
 /* =========================================
    GLOBAL WINDOW HANDLES
@@ -30,37 +32,48 @@ HWND hSoilWet;
 HWND hOutput;
 
 /* =========================================
-   OUTPUT BUFFER
+   SAFE OUTPUT BUFFER
    ========================================= */
 
-static void append_text(
+static int append_text(
     char *buffer,
     size_t capacity,
     const char *format,
-    const char *value
+    ...
 ) {
     size_t used = strlen(buffer);
 
-    if (used < capacity - 1) {
-        snprintf(
-            buffer + used,
-            capacity - used,
-            format,
-            value
-        );
-    }
+    if (used >= capacity)
+        return 0;
+
+    va_list args;
+    va_start(args, format);
+
+    int written = vsnprintf(
+        buffer + used,
+        capacity - used,
+        format,
+        args
+    );
+
+    va_end(args);
+
+    return written >= 0 &&
+           (size_t)written < capacity - used;
 }
 
 /* =========================================
    AST TRAVERSALS
    ========================================= */
 
-/* Pre-order: Root, Left, Right */
+/* Pre-order: Root -> Left -> Right */
 
-void display_preorder(ASTNode *root, char *buffer,
-                      size_t capacity) {
-
-    if (root == NULL) return;
+static void display_preorder(
+    ASTNode *root,
+    char *buffer,
+    size_t capacity
+) {
+    if (!root) return;
 
     append_text(buffer, capacity, "%s ", root->value);
 
@@ -68,34 +81,39 @@ void display_preorder(ASTNode *root, char *buffer,
     display_preorder(root->right, buffer, capacity);
 }
 
-/* In-order: Left, Root, Right */
+/* In-order: Left -> Root -> Right */
 
-void display_inorder(ASTNode *root, char *buffer,
-                     size_t capacity) {
+static void display_inorder(
+    ASTNode *root,
+    char *buffer,
+    size_t capacity
+) {
+    if (!root) return;
 
-    if (root == NULL) return;
-
-    if (root->type == NODE_OPERATOR) {
-        append_text(buffer, capacity, "%s", "(");
-    }
+    if (root->type == NODE_OPERATOR)
+        append_text(buffer, capacity, "(");
 
     display_inorder(root->left, buffer, capacity);
 
-    append_text(buffer, capacity, "%s ", root->value);
+    append_text(buffer, capacity, "%s", root->value);
+
+    if (root->type == NODE_OPERATOR)
+        append_text(buffer, capacity, " ");
 
     display_inorder(root->right, buffer, capacity);
 
-    if (root->type == NODE_OPERATOR) {
-        append_text(buffer, capacity, "%s", ")");
-    }
+    if (root->type == NODE_OPERATOR)
+        append_text(buffer, capacity, ")");
 }
 
-/* Post-order: Left, Right, Root */
+/* Post-order: Left -> Right -> Root */
 
-void display_postorder(ASTNode *root, char *buffer,
-                       size_t capacity) {
-
-    if (root == NULL) return;
+static void display_postorder(
+    ASTNode *root,
+    char *buffer,
+    size_t capacity
+) {
+    if (!root) return;
 
     display_postorder(root->left, buffer, capacity);
     display_postorder(root->right, buffer, capacity);
@@ -104,7 +122,77 @@ void display_postorder(ASTNode *root, char *buffer,
 }
 
 /* =========================================
-   VARIABLE EVALUATION
+   AST TREE VISUALIZATION
+   ========================================= */
+
+static void display_tree_recursive(
+    ASTNode *root,
+    char *buffer,
+    size_t capacity,
+    const char *prefix,
+    int is_last,
+    int is_root
+) {
+    if (!root) return;
+
+    if (is_root) {
+        append_text(
+            buffer, capacity,
+            "%s [ROOT]\n",
+            root->value
+        );
+    } else {
+        append_text(
+            buffer, capacity,
+            "%s%s%s\n",
+            prefix,
+            is_last ? "`-- " : "|-- ",
+            root->value
+        );
+    }
+
+    char next_prefix[256];
+
+    if (is_root) {
+        snprintf(next_prefix, sizeof(next_prefix), "");
+    } else {
+        snprintf(
+            next_prefix,
+            sizeof(next_prefix),
+            "%s%s",
+            prefix,
+            is_last ? "    " : "|   "
+        );
+    }
+
+    int has_left = root->left != NULL;
+    int has_right = root->right != NULL;
+
+    if (has_left) {
+        display_tree_recursive(
+            root->left,
+            buffer,
+            capacity,
+            next_prefix,
+            !has_right,
+            0
+        );
+    }
+
+    if (has_right) {
+        display_tree_recursive(
+            root->right,
+            buffer,
+            capacity,
+            next_prefix,
+            1,
+            0
+        );
+    }
+}
+
+/* =========================================
+   VARIABLE STRUCTURE
    ========================================= */
 
 typedef struct {
@@ -114,23 +202,22 @@ typedef struct {
 } Variables;
 
 /* =========================================
-   RECURSIVE AST EVALUATION
+   AST EVALUATION
    ========================================= */
 
-int evaluate_ast(
+static int evaluate_ast(
     ASTNode *root,
     Variables vars,
     double *result,
     char *error,
     size_t error_size
 ) {
-
-    if (root == NULL) {
+    if (!root) {
         snprintf(error, error_size, "Invalid AST node.");
         return 0;
     }
 
-    /* Number node */
+    /* Number */
 
     if (root->type == NODE_NUMBER) {
 
@@ -138,8 +225,11 @@ int evaluate_ast(
         double value = strtod(root->value, &end);
 
         if (*end != '\0') {
-            snprintf(error, error_size,
-                     "Invalid number: %s", root->value);
+            snprintf(
+                error, error_size,
+                "Invalid number: %s",
+                root->value
+            );
             return 0;
         }
 
@@ -147,25 +237,25 @@ int evaluate_ast(
         return 1;
     }
 
-    /* Identifier node */
+    /* Identifier */
 
     if (root->type == NODE_IDENTIFIER) {
 
-        if (strcmp(root->value, "moisture") == 0) {
+        if (strcmp(root->value, "moisture") == 0)
             *result = vars.moisture;
-        }
 
-        else if (strcmp(root->value, "dry_soil") == 0) {
+        else if (strcmp(root->value, "dry_soil") == 0)
             *result = vars.dry_soil;
-        }
 
-        else if (strcmp(root->value, "soil_wet") == 0) {
+        else if (strcmp(root->value, "soil_wet") == 0)
             *result = vars.soil_wet;
-        }
 
         else {
-            snprintf(error, error_size,
-                     "Unknown variable: %s", root->value);
+            snprintf(
+                error, error_size,
+                "Unknown variable: %s",
+                root->value
+            );
             return 0;
         }
 
@@ -184,63 +274,58 @@ int evaluate_ast(
         }
 
         if (!evaluate_ast(
-                root->right, vars, &right,
-                error, error_size
-            )) {
+                root->right, vars,
+                &right, error, error_size
+            ))
             return 0;
-        }
 
         *result = (right == 0) ? 1 : 0;
+
         return 1;
     }
 
     /* Binary operators */
 
+    if (root->left == NULL || root->right == NULL) {
+        snprintf(error, error_size, "Invalid binary operator.");
+        return 0;
+    }
+
     double left, right;
 
-    if (root->left == NULL || root->right == NULL) {
-        snprintf(error, error_size,
-                 "Invalid binary operator: %s", root->value);
+    if (!evaluate_ast(
+            root->left, vars,
+            &left, error, error_size
+        ))
         return 0;
-    }
 
     if (!evaluate_ast(
-            root->left, vars, &left,
-            error, error_size
-        )) {
+            root->right, vars,
+            &right, error, error_size
+        ))
         return 0;
-    }
 
-    if (!evaluate_ast(
-            root->right, vars, &right,
-            error, error_size
-        )) {
-        return 0;
-    }
-
-    if (strcmp(root->value, "<") == 0) {
+    if (strcmp(root->value, "<") == 0)
         *result = left < right;
-    }
 
-    else if (strcmp(root->value, ">") == 0) {
+    else if (strcmp(root->value, ">") == 0)
         *result = left > right;
-    }
 
-    else if (strcmp(root->value, "==") == 0) {
+    else if (strcmp(root->value, "==") == 0)
         *result = left == right;
-    }
 
-    else if (strcmp(root->value, "&&") == 0) {
+    else if (strcmp(root->value, "&&") == 0)
         *result = (left != 0 && right != 0);
-    }
 
-    else if (strcmp(root->value, "||") == 0) {
+    else if (strcmp(root->value, "||") == 0)
         *result = (left != 0 || right != 0);
-    }
 
     else {
-        snprintf(error, error_size,
-                 "Unsupported operator: %s", root->value);
+        snprintf(
+            error, error_size,
+            "Unsupported operator: %s",
+            root->value
+        );
         return 0;
     }
 
@@ -248,88 +333,127 @@ int evaluate_ast(
 }
 
 /* =========================================
-   VALIDATE NUMERIC INPUT
+   READ NUMERIC INPUT
    ========================================= */
 
-int read_number(HWND control, double *value) {
+static int read_number(HWND control, double *value) {
 
     char text[64];
+
     GetWindowTextA(control, text, sizeof(text));
 
-    if (text[0] == '\0') return 0;
+    if (text[0] == '\0')
+        return 0;
 
     char *end;
+
     double number = strtod(text, &end);
 
-    while (isspace((unsigned char)*end)) {
+    while (isspace((unsigned char)*end))
         end++;
-    }
 
-    if (end == text || *end != '\0') {
+    if (end == text || *end != '\0')
         return 0;
-    }
 
     *value = number;
+
     return 1;
 }
 
 /* =========================================
-   EVALUATE BUTTON FUNCTION
+   RUN COMPLETE COMPILATION
    ========================================= */
 
-void run_evaluation(HWND hwnd) {
+static void run_evaluation(HWND hwnd) {
 
     char expression[512];
     char error[256] = "";
 
-    double moisture, dry_soil, soil_wet;
+    double moisture;
+    double dry_soil;
+    double soil_wet;
+
+    /* Get expression */
 
     GetWindowTextA(
-        hExpression, expression, sizeof(expression)
+        hExpression,
+        expression,
+        sizeof(expression)
     );
 
-    /* Read variable values */
-
-    if (!read_number(hMoisture, &moisture)) {
-        MessageBoxA(hwnd,
-            "Enter a valid moisture number.",
-            "Input Error", MB_OK | MB_ICONWARNING);
+    if (expression[0] == '\0') {
+        MessageBoxA(
+            hwnd,
+            "Please enter an expression.",
+            "Input Error",
+            MB_OK | MB_ICONWARNING
+        );
         return;
     }
+
+    /* Read moisture */
+
+    if (!read_number(hMoisture, &moisture) ||
+        moisture < 0 || moisture > 100) {
+
+        MessageBoxA(
+            hwnd,
+            "Moisture must be a number between 0 and 100.",
+            "Input Error",
+            MB_OK | MB_ICONWARNING
+        );
+        return;
+    }
+
+    /* Read dry soil */
 
     if (!read_number(hDrySoil, &dry_soil) ||
         (dry_soil != 0 && dry_soil != 1)) {
-        MessageBoxA(hwnd,
-            "Dry soil must be 0 or 1.",
-            "Input Error", MB_OK | MB_ICONWARNING);
+
+        MessageBoxA(
+            hwnd,
+            "Dry Soil must be 0 or 1.",
+            "Input Error",
+            MB_OK | MB_ICONWARNING
+        );
         return;
     }
+
+    /* Read soil wet */
 
     if (!read_number(hSoilWet, &soil_wet) ||
         (soil_wet != 0 && soil_wet != 1)) {
-        MessageBoxA(hwnd,
-            "Soil wet must be 0 or 1.",
-            "Input Error", MB_OK | MB_ICONWARNING);
+
+        MessageBoxA(
+            hwnd,
+            "Soil Wet must be 0 or 1.",
+            "Input Error",
+            MB_OK | MB_ICONWARNING
+        );
         return;
     }
 
-    /* Build AST */
+    /* Parse expression */
 
     ASTNode *root = parse_expression(
-        expression, error, sizeof(error)
+        expression,
+        error,
+        sizeof(error)
     );
 
-    if (root == NULL) {
+    if (!root) {
 
-        if (error[0] == '\0') {
+        if (error[0] == '\0')
             strcpy(error, "Invalid expression.");
-        }
 
         SetWindowTextA(hOutput, error);
 
-        MessageBoxA(hwnd, error,
-            "Expression Error",
-            MB_OK | MB_ICONERROR);
+        MessageBoxA(
+            hwnd,
+            error,
+            "Parser Error",
+            MB_OK | MB_ICONERROR
+        );
 
         return;
     }
@@ -347,79 +471,239 @@ void run_evaluation(HWND hwnd) {
     /* Evaluate AST */
 
     if (!evaluate_ast(
-            root, vars, &result,
-            error, sizeof(error)
+            root, vars,
+            &result, error, sizeof(error)
         )) {
 
         SetWindowTextA(hOutput, error);
 
-        MessageBoxA(hwnd, error,
+        MessageBoxA(
+            hwnd,
+            error,
             "Evaluation Error",
-            MB_OK | MB_ICONERROR);
+            MB_OK | MB_ICONERROR
+        );
 
         ast_destroy(root);
         return;
     }
 
-    /* Prepare traversal outputs */
+    /* Prepare traversal buffers */
 
     char preorder[2048] = "";
     char inorder[2048] = "";
     char postorder[2048] = "";
 
-    display_preorder(root, preorder, sizeof(preorder));
-    display_inorder(root, inorder, sizeof(inorder));
-    display_postorder(root, postorder, sizeof(postorder));
+    display_preorder(
+        root, preorder, sizeof(preorder)
+    );
 
-    /* Calculate statistics */
+    display_inorder(
+        root, inorder, sizeof(inorder)
+    );
+
+    display_postorder(
+        root, postorder, sizeof(postorder)
+    );
+
+    /* Prepare AST visualization */
+
+    char tree[4096] = "";
+
+    display_tree_recursive(
+        root,
+        tree,
+        sizeof(tree),
+        "",
+        1,
+        1
+    );
+
+    /* Prepare TAC */
+
+    char tac[4096] = "";
+
+    if (!codegen_tac(root, tac, sizeof(tac))) {
+
+        SetWindowTextA(
+            hOutput,
+            "Failed to generate Three-Address Code."
+        );
+
+        ast_destroy(root);
+        return;
+    }
+
+    /* Prepare VM instructions */
+
+    char vm[4096] = "";
+
+    if (!codegen_vm(root, vm, sizeof(vm))) {
+
+        SetWindowTextA(
+            hOutput,
+            "Failed to generate VM instructions."
+        );
+
+        ast_destroy(root);
+        return;
+    }
+
+    /* Tree statistics */
 
     int nodes = ast_count_nodes(root);
     int height = ast_height(root);
 
-    /* Final output */
+    /* Prepare final output */
 
-    char output[8192];
+    char output[20000] = "";
 
-    snprintf(output, sizeof(output),
-
+    append_text(
+        output, sizeof(output),
         "========== IRRIGATION COMPILER ==========\r\n\r\n"
+    );
 
-        "EXPRESSION:\r\n%s\r\n\r\n"
+    append_text(
+        output, sizeof(output),
+        "EXPRESSION:\r\n%s\r\n\r\n",
+        expression
+    );
 
-        "VARIABLE VALUES:\r\n"
+    append_text(
+        output, sizeof(output),
+        "========== VARIABLE VALUES ==========\r\n\r\n"
+    );
+
+    append_text(
+        output, sizeof(output),
         "Moisture = %.2f\r\n"
         "Dry Soil = %.0f\r\n"
-        "Soil Wet = %.0f\r\n\r\n"
-
-        "========== AST TRAVERSALS ==========\r\n\r\n"
-
-        "PRE-ORDER:\r\n%s\r\n\r\n"
-
-        "IN-ORDER:\r\n%s\r\n\r\n"
-
-        "POST-ORDER:\r\n%s\r\n\r\n"
-
-        "========== TREE STATISTICS ==========\r\n\r\n"
-
-        "Total Nodes: %d\r\n"
-        "Tree Height: %d\r\n\r\n"
-
-        "========== EVALUATION RESULT ==========\r\n\r\n"
-
-        "Result: %.0f\r\n"
-        "Irrigation Needed: %s\r\n",
-
-        expression,
-        moisture, dry_soil, soil_wet,
-        preorder, inorder, postorder,
-        nodes, height,
-        result,
-        result != 0 ? "TRUE (1)" : "FALSE (0)"
+        "Soil Wet = %.0f\r\n\r\n",
+        ""
     );
+
+    /* Append actual values separately */
+
+    append_text(
+        output, sizeof(output),
+        "Moisture: %.2f\r\n"
+        "Dry Soil: %.0f\r\n"
+        "Soil Wet: %.0f\r\n\r\n",
+        ""
+    );
+
+    /* Correctly append formatted variable values */
+
+    {
+        size_t used = strlen(output);
+
+        snprintf(
+            output + used,
+            sizeof(output) - used,
+            "INPUT VALUES:\r\n"
+            "Moisture = %.2f\r\n"
+            "Dry Soil = %.0f\r\n"
+            "Soil Wet = %.0f\r\n\r\n",
+            moisture, dry_soil, soil_wet
+        );
+    }
+
+    append_text(
+        output, sizeof(output),
+        "========== AST TRAVERSALS ==========\r\n\r\n"
+    );
+
+    append_text(
+        output, sizeof(output),
+        "PRE-ORDER:\r\n%s\r\n\r\n",
+        preorder
+    );
+
+    append_text(
+        output, sizeof(output),
+        "IN-ORDER:\r\n%s\r\n\r\n",
+        inorder
+    );
+
+    append_text(
+        output, sizeof(output),
+        "POST-ORDER:\r\n%s\r\n\r\n",
+        postorder
+    );
+
+    append_text(
+        output, sizeof(output),
+        "========== AST TREE VISUALIZATION ==========\r\n\r\n"
+    );
+
+    append_text(
+        output, sizeof(output),
+        "%s\r\n",
+        tree
+    );
+
+    append_text(
+        output, sizeof(output),
+        "========== TREE STATISTICS ==========\r\n\r\n"
+    );
+
+    {
+        size_t used = strlen(output);
+
+        snprintf(
+            output + used,
+            sizeof(output) - used,
+            "Total Nodes: %d\r\n"
+            "Tree Height: %d\r\n\r\n",
+            nodes, height
+        );
+    }
+
+    append_text(
+        output, sizeof(output),
+        "========== THREE-ADDRESS CODE ==========\r\n\r\n"
+    );
+
+    append_text(
+        output, sizeof(output),
+        "%s\r\n",
+        tac
+    );
+
+    append_text(
+        output, sizeof(output),
+        "========== VIRTUAL MACHINE CODE ==========\r\n\r\n"
+    );
+
+    append_text(
+        output, sizeof(output),
+        "%s\r\n",
+        vm
+    );
+
+    append_text(
+        output, sizeof(output),
+        "========== EVALUATION RESULT ==========\r\n\r\n"
+    );
+
+    {
+        size_t used = strlen(output);
+
+        snprintf(
+            output + used,
+            sizeof(output) - used,
+            "Result: %.0f\r\n"
+            "Irrigation Needed: %s\r\n",
+            result,
+            result != 0 ? "TRUE (1)" : "FALSE (0)"
+        );
+    }
+
+    /* Display everything */
 
     SetWindowTextA(hOutput, output);
 
-    /* Release allocated memory */
+    /* Release AST memory */
 
     ast_destroy(root);
 }
@@ -428,88 +712,146 @@ void run_evaluation(HWND hwnd) {
    CREATE GUI CONTROLS
    ========================================= */
 
-void create_controls(HWND hwnd, HINSTANCE instance) {
+static void create_controls(
+    HWND hwnd,
+    HINSTANCE instance
+) {
 
-    CreateWindowA("STATIC",
+    CreateWindowA(
+        "STATIC",
         "MOISTURE RULE COMPILER",
         WS_VISIBLE | WS_CHILD,
-        25, 15, 550, 35,
-        hwnd, NULL, instance, NULL);
+        25, 15, 600, 35,
+        hwnd, NULL, instance, NULL
+    );
 
-    CreateWindowA("STATIC",
+    CreateWindowA(
+        "STATIC",
         "Irrigation Expression:",
         WS_VISIBLE | WS_CHILD,
-        25, 65, 180, 25,
-        hwnd, NULL, instance, NULL);
+        25, 65, 200, 25,
+        hwnd, NULL, instance, NULL
+    );
 
-    hExpression = CreateWindowA("EDIT",
+    hExpression = CreateWindowA(
+        "EDIT",
         "(moisture < 35 || dry_soil == 1) && !soil_wet",
-        WS_VISIBLE | WS_CHILD | WS_BORDER | ES_AUTOHSCROLL,
-        25, 90, 820, 30,
-        hwnd, (HMENU)ID_EXPRESSION, instance, NULL);
+        WS_VISIBLE | WS_CHILD | WS_BORDER |
+        ES_AUTOHSCROLL,
+        25, 90, 1000, 32,
+        hwnd, (HMENU)ID_EXPRESSION,
+        instance, NULL
+    );
 
-    CreateWindowA("STATIC",
-        "Moisture:",
+    CreateWindowA(
+        "STATIC",
+        "Moisture (0-100):",
         WS_VISIBLE | WS_CHILD,
-        25, 145, 100, 25,
-        hwnd, NULL, instance, NULL);
+        25, 145, 160, 25,
+        hwnd, NULL, instance, NULL
+    );
 
-    hMoisture = CreateWindowA("EDIT",
+    hMoisture = CreateWindowA(
+        "EDIT",
         "32",
-        WS_VISIBLE | WS_CHILD | WS_BORDER | ES_AUTOHSCROLL,
-        25, 170, 150, 30,
-        hwnd, (HMENU)ID_MOISTURE, instance, NULL);
+        WS_VISIBLE | WS_CHILD | WS_BORDER |
+        ES_AUTOHSCROLL,
+        25, 170, 180, 32,
+        hwnd, (HMENU)ID_MOISTURE,
+        instance, NULL
+    );
 
-    CreateWindowA("STATIC",
+    CreateWindowA(
+        "STATIC",
         "Dry Soil (0 or 1):",
         WS_VISIBLE | WS_CHILD,
-        220, 145, 150, 25,
-        hwnd, NULL, instance, NULL);
+        240, 145, 160, 25,
+        hwnd, NULL, instance, NULL
+    );
 
-    hDrySoil = CreateWindowA("EDIT",
+    hDrySoil = CreateWindowA(
+        "EDIT",
         "0",
-        WS_VISIBLE | WS_CHILD | WS_BORDER | ES_AUTOHSCROLL,
-        220, 170, 150, 30,
-        hwnd, (HMENU)ID_DRY_SOIL, instance, NULL);
+        WS_VISIBLE | WS_CHILD | WS_BORDER |
+        ES_AUTOHSCROLL,
+        240, 170, 180, 32,
+        hwnd, (HMENU)ID_DRY_SOIL,
+        instance, NULL
+    );
 
-    CreateWindowA("STATIC",
+    CreateWindowA(
+        "STATIC",
         "Soil Wet (0 or 1):",
         WS_VISIBLE | WS_CHILD,
-        415, 145, 150, 25,
-        hwnd, NULL, instance, NULL);
+        455, 145, 160, 25,
+        hwnd, NULL, instance, NULL
+    );
 
-    hSoilWet = CreateWindowA("EDIT",
+    hSoilWet = CreateWindowA(
+        "EDIT",
         "0",
-        WS_VISIBLE | WS_CHILD | WS_BORDER | ES_AUTOHSCROLL,
-        415, 170, 150, 30,
-        hwnd, (HMENU)ID_SOIL_WET, instance, NULL);
+        WS_VISIBLE | WS_CHILD | WS_BORDER |
+        ES_AUTOHSCROLL,
+        455, 170, 180, 32,
+        hwnd, (HMENU)ID_SOIL_WET,
+        instance, NULL
+    );
 
-    CreateWindowA("BUTTON",
+    CreateWindowA(
+        "BUTTON",
         "EVALUATE IRRIGATION RULE",
         WS_VISIBLE | WS_CHILD | BS_PUSHBUTTON,
-        25, 225, 820, 40,
-        hwnd, (HMENU)ID_EVALUATE, instance, NULL);
+        25, 225, 1000, 42,
+        hwnd, (HMENU)ID_EVALUATE,
+        instance, NULL
+    );
 
-    CreateWindowA("STATIC",
-        "COMPILER OUTPUT:",
+    CreateWindowA(
+        "STATIC",
+        "COMPILER OUTPUT",
         WS_VISIBLE | WS_CHILD,
-        25, 285, 200, 25,
-        hwnd, NULL, instance, NULL);
+        25, 285, 300, 25,
+        hwnd, NULL, instance, NULL
+    );
 
-    hOutput = CreateWindowA("EDIT",
-        "Enter your expression and click EVALUATE.",
+    hOutput = CreateWindowA(
+        "EDIT",
+        "Enter an expression and click EVALUATE.",
         WS_VISIBLE | WS_CHILD | WS_BORDER |
         ES_MULTILINE | ES_AUTOVSCROLL |
-        ES_READONLY | WS_VSCROLL,
-        25, 315, 820, 350,
-        hwnd, (HMENU)ID_OUTPUT, instance, NULL);
+        ES_AUTOHSCROLL | ES_READONLY |
+        WS_VSCROLL | WS_HSCROLL,
+        25, 315, 1000, 550,
+        hwnd, (HMENU)ID_OUTPUT,
+        instance, NULL
+    );
+
+    /* Use a readable monospace font for compiler output */
+
+    HFONT output_font = CreateFontA(
+        17, 0, 0, 0, FW_NORMAL,
+        FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        FIXED_PITCH | FF_MODERN,
+        "Consolas"
+    );
+
+    SendMessageA(
+        hOutput,
+        WM_SETFONT,
+        (WPARAM)output_font,
+        TRUE
+    );
 }
 
 /* =========================================
    WINDOW PROCEDURE
    ========================================= */
 
-LRESULT CALLBACK WindowProcedure(
+static LRESULT CALLBACK WindowProcedure(
     HWND hwnd,
     UINT message,
     WPARAM wParam,
@@ -519,25 +861,31 @@ LRESULT CALLBACK WindowProcedure(
     switch (message) {
 
         case WM_CREATE:
+
             create_controls(
                 hwnd,
                 ((LPCREATESTRUCT)lParam)->hInstance
             );
+
             return 0;
 
         case WM_COMMAND:
 
-            if (LOWORD(wParam) == ID_EVALUATE) {
+            if (LOWORD(wParam) == ID_EVALUATE &&
+                HIWORD(wParam) == BN_CLICKED) {
+
                 run_evaluation(hwnd);
             }
 
             return 0;
 
         case WM_DESTROY:
+
             PostQuitMessage(0);
             return 0;
 
         default:
+
             return DefWindowProcA(
                 hwnd, message, wParam, lParam
             );
@@ -558,7 +906,8 @@ int WINAPI WinMain(
     (void)hPrevInstance;
     (void)lpCmdLine;
 
-    const char CLASS_NAME[] = "MoistureCompilerWindow";
+    const char CLASS_NAME[] =
+        "MoistureCompilerWindow";
 
     WNDCLASSA wc = {0};
 
@@ -569,9 +918,14 @@ int WINAPI WinMain(
     wc.hCursor = LoadCursor(NULL, IDC_ARROW);
 
     if (!RegisterClassA(&wc)) {
-        MessageBoxA(NULL,
+
+        MessageBoxA(
+            NULL,
             "Window registration failed.",
-            "Error", MB_OK | MB_ICONERROR);
+            "Application Error",
+            MB_OK | MB_ICONERROR
+        );
+
         return 1;
     }
 
@@ -580,16 +934,25 @@ int WINAPI WinMain(
         CLASS_NAME,
         "Task 1 - Moisture Rule Compiler",
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT,
-        900, 740,
-        NULL, NULL,
-        hInstance, NULL
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        1100,
+        950,
+        NULL,
+        NULL,
+        hInstance,
+        NULL
     );
 
     if (hwnd == NULL) {
-        MessageBoxA(NULL,
+
+        MessageBoxA(
+            NULL,
             "Window creation failed.",
-            "Error", MB_OK | MB_ICONERROR);
+            "Application Error",
+            MB_OK | MB_ICONERROR
+        );
+
         return 1;
     }
 
@@ -598,9 +961,10 @@ int WINAPI WinMain(
 
     MSG msg = {0};
 
-    while (GetMessage(&msg, NULL, 0, 0) > 0) {
+    while (GetMessageA(&msg, NULL, 0, 0) > 0) {
+
         TranslateMessage(&msg);
-        DispatchMessage(&msg);
+        DispatchMessageA(&msg);
     }
 
     return (int)msg.wParam;
