@@ -2,8 +2,6 @@
 #ifndef AST_H
 #define AST_H
 
-#include <stdio.h>
-
 /* Types of AST nodes */
 typedef enum {
     NODE_NUMBER,
@@ -11,7 +9,7 @@ typedef enum {
     NODE_OPERATOR
 } NodeType;
 
-/* Binary expression tree node */
+/* A node in the Abstract Syntax Tree */
 typedef struct ASTNode {
     NodeType type;
     char value[32];
@@ -21,7 +19,7 @@ typedef struct ASTNode {
 
 } ASTNode;
 
-/* Node creation */
+/* Create a node */
 ASTNode *ast_create_node(
     NodeType type,
     const char *value,
@@ -38,7 +36,7 @@ void ast_postorder(ASTNode *root);
 int ast_count_nodes(ASTNode *root);
 int ast_height(ASTNode *root);
 
-/* Memory cleanup */
+/* Free allocated AST memory */
 void ast_destroy(ASTNode *root);
 
 #endif
