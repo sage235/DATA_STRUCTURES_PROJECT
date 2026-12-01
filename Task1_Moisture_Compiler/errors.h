@@ -22,7 +22,9 @@ typedef enum {
     ERR_TRAILING_INPUT,
     ERR_UNBOUND_NAME,
     ERR_MISSING_VALUE,
-    ERR_OUT_OF_MEMORY
+    ERR_OUT_OF_MEMORY,
+    ERR_BAD_VALUES,
+    ERR_VM_FAULT
 } ErrCode;
 
 #define ERR_MSG_LEN 160
@@ -56,6 +58,29 @@ static inline void err_set(Error *e, ErrCode code, int pos, const char *fmt, ...
 static inline int err_ok(const Error *e)
 {
     return e == NULL || e->code == ERR_NONE;
+}
+
+/* Name of an error code ("ERR_UNBOUND_NAME"), for logs and the batch tester. */
+static inline const char *err_code_name(ErrCode c)
+{
+    switch (c) {
+    case ERR_NONE:             return "ERR_NONE";
+    case ERR_EMPTY_INPUT:      return "ERR_EMPTY_INPUT";
+    case ERR_UNEXPECTED_CHAR:  return "ERR_UNEXPECTED_CHAR";
+    case ERR_NAME_TOO_LONG:    return "ERR_NAME_TOO_LONG";
+    case ERR_NUMBER_TOO_LARGE: return "ERR_NUMBER_TOO_LARGE";
+    case ERR_TOO_MANY_TOKENS:  return "ERR_TOO_MANY_TOKENS";
+    case ERR_UNEXPECTED_TOKEN: return "ERR_UNEXPECTED_TOKEN";
+    case ERR_MISSING_RPAREN:   return "ERR_MISSING_RPAREN";
+    case ERR_UNEXPECTED_END:   return "ERR_UNEXPECTED_END";
+    case ERR_TRAILING_INPUT:   return "ERR_TRAILING_INPUT";
+    case ERR_UNBOUND_NAME:     return "ERR_UNBOUND_NAME";
+    case ERR_MISSING_VALUE:    return "ERR_MISSING_VALUE";
+    case ERR_OUT_OF_MEMORY:    return "ERR_OUT_OF_MEMORY";
+    case ERR_BAD_VALUES:       return "ERR_BAD_VALUES";
+    case ERR_VM_FAULT:         return "ERR_VM_FAULT";
+    }
+    return "ERR_UNKNOWN";
 }
 
 #endif /* ERRORS_H */
